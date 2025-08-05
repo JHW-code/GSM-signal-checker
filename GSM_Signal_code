@@ -1,0 +1,256 @@
+/*
+ * ESP32 SIM900A 2G Signal Strength Checker
+ *
+ * This sketch interfaces an ESP32 Super Mini C3 with a SIM900A module and an I2C OLED display.
+ * It allows the user to manually select between UK mobile networks (Three, EE, O2, Vodafone)
+ * using a push button and displays the 2G GSM signal strength on the OLED screen.
+ *
+ * NOTE: The SIM900A is a 2G-only module. It cannot connect to or report on 4G networks.
+ *
+ * Hardware connections:
+ *
+ * 1. ESP32 to SIM900A:
+ * - ESP32 TX2 (GPIO17) -> SIM900A RXD
+ * - ESP32 RX2 (GPIO16) -> SIM900A TXD
+ * - ESP32 GND -> SIM900A GND
+ * - SIM900A requires a stable 5V, 2A power supply. Do NOT power it from the ESP32.
+ * - A separate power supply for the SIM900A is mandatory.
+ * - SIM900A PWRKEY pin needs to be connected to an ESP32 GPIO (e.g., GPIO4).
+ *
+ * 2. ESP32 to 0.96" I2C OLED:
+ * - ESP32 SDA (GPIO21) -> OLED SDA
+ * - ESP32 SCL (GPIO22) -> OLED SCL
+ * - ESP32 3.3V -> OLED VCC (check your specific OLED board, some need 5V)
+ * - ESP32 GND -> OLED GND
+ *
+ * 3. ESP32 to Push Button:
+ * - One side of the button to ESP32 GPIO5.
+ * - The other side of the button to ESP32 GND.
+ * - This uses the internal pull-up resistor of the ESP32, so no external resistor is needed.
+ *
+ * Required Libraries:
+ * - Adafruit GFX Library (by Adafruit)
+ * - Adafruit SSD1306 Library (by Adafruit)
+ *
+ * You can install these from the Arduino IDE Library Manager.
+ *
+ * AT Commands used:
+ * - AT: Check if the module is responsive.
+ * - AT+CMGF=1: Set SMS to text mode (a general initialization command).
+ * - AT+CSQ: Get signal quality.
+ * - AT+COPS=?: List available operators.
+ * - AT+COPS=1,2,"<MCCMNC>": Manually select a network.
+ *
+ * UK Network MCCMNC Codes:
+ * - O2: 23410
+ * - Vodafone: 23415
+ * - Three: 23420
+ * - EE: 23430
+ */
+
+#include <HardwareSerial.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+// OLED Display settings
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET -1
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+// SIM900A Module settings
+// Using HardwareSerial2 for communication with SIM900A
+HardwareSerial simSerial(2);
+#define SIM900_TX 17 // ESP32 TX2 pin
+#define SIM900_RX 16 // ESP32 RX2 pin
+#define SIM900_PWRKEY 4 // ESP32 pin connected to SIM900A's PWRKEY
+#define SIM900_BAUD 9600
+
+// Button settings
+#define BUTTON_PIN 5
+unsigned long lastButtonPress = 0;
+const unsigned long debounceDelay = 200;
+
+// Network data structure
+struct Network {
+  const char* name;
+  const char* mccmnc;
+};
+
+// List of UK networks to cycle through
+Network networks[] = {
+  {"Three", "23420"},
+  {"EE", "23430"},
+  {"O2", "23410"},
+  {"Vodafone", "23415"}
+};
+const int numNetworks = sizeof(networks) / sizeof(networks[0]);
+int currentNetworkIndex = 0;
+
+void setup() {
+  // Initialize Serial for debugging
+  Serial.begin(115200);
+
+  // Initialize OLED display
+  Wire.begin(21, 22); // SDA, SCL pins for ESP32
+  if(!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println(F("SSD1306 allocation failed"));
+    for(;;);
+  }
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0,0);
+  display.println("Signal Checker");
+  display.println("Initializing...");
+  display.display();
+  
+  // Power on the SIM900A module
+  pinMode(SIM900_PWRKEY, OUTPUT);
+  powerOnSIM900();
+
+  // Initialize the SIM900A hardware serial port
+  simSerial.begin(SIM900_BAUD, SERIAL_8N1, SIM900_RX, SIM900_TX);
+
+  // Configure button pin
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+}
+
+void loop() {
+  // Check for button press
+  if (digitalRead(BUTTON_PIN) == LOW && millis() - lastButtonPress > debounceDelay) {
+    lastButtonPress = millis();
+    // Cycle to the next network in the list
+    currentNetworkIndex = (currentNetworkIndex + 1) % numNetworks;
+    selectNetwork(networks[currentNetworkIndex].mccmnc);
+  }
+
+  // Poll for signal strength every 10 seconds
+  static unsigned long lastCheckTime = 0;
+  if (millis() - lastCheckTime > 10000) {
+    lastCheckTime = millis();
+    getSignalStrength();
+  }
+}
+
+// Function to power on the SIM900A module by toggling the PWRKEY pin
+void powerOnSIM900() {
+  digitalWrite(SIM900_PWRKEY, LOW);
+  delay(1000);
+  digitalWrite(SIM900_PWRKEY, HIGH);
+  delay(5000); // Give the module time to start up
+}
+
+// Function to send an AT command and wait for a response
+String sendATCommand(String command, int timeout) {
+  simSerial.println(command);
+  String response = "";
+  unsigned long startTime = millis();
+  while (millis() - startTime < timeout) {
+    while (simSerial.available()) {
+      response += (char)simSerial.read();
+    }
+    if (response.endsWith("OK\r\n") || response.endsWith("ERROR\r\n")) {
+      break;
+    }
+  }
+  Serial.print("Command: ");
+  Serial.println(command);
+  Serial.print("Response: ");
+  Serial.println(response);
+  return response;
+}
+
+// Function to select a network
+void selectNetwork(const char* mccmnc) {
+  display.clearDisplay();
+  display.setCursor(0, 0);
+  display.println("Selecting Network...");
+  display.println(networks[currentNetworkIndex].name);
+  display.display();
+  
+  String command = "AT+COPS=1,2,\"";
+  command += mccmnc;
+  command += "\"";
+
+  String response = sendATCommand(command, 30000); // Network selection can take longer
+  
+  display.clearDisplay();
+  display.setCursor(0, 0);
+  display.println("Network Selected:");
+  display.println(networks[currentNetworkIndex].name);
+  display.display();
+  
+  if (response.indexOf("OK") != -1) {
+    Serial.println("Network selection successful.");
+  } else {
+    Serial.println("Network selection failed.");
+    display.clearDisplay();
+    display.setCursor(0, 0);
+    display.println("Failed to select");
+    display.println(networks[currentNetworkIndex].name);
+    display.display();
+    delay(3000);
+  }
+}
+
+// Function to get and display signal strength
+void getSignalStrength() {
+  String response = sendATCommand("AT+CSQ", 1000);
+  int csq_value = 99;
+  
+  // Parse the response
+  int start_index = response.indexOf("+CSQ: ");
+  if (start_index != -1) {
+    String csq_str = response.substring(start_index + 6);
+    csq_value = csq_str.substring(0, csq_str.indexOf(',')).toInt();
+  }
+
+  // Convert CSQ value to dBm and quality text
+  String qualityText;
+  int rssi_dbm;
+
+  if (csq_value == 99) {
+    qualityText = "No Signal";
+    rssi_dbm = 0; // Placeholder for no signal
+  } else if (csq_value == 0) {
+    qualityText = "Marginal";
+    rssi_dbm = -113;
+  } else if (csq_value == 1) {
+    qualityText = "Marginal";
+    rssi_dbm = -111;
+  } else if (csq_value >= 2 && csq_value <= 30) {
+    rssi_dbm = -113 + (2 * csq_value);
+    if (rssi_dbm >= -80) {
+      qualityText = "Good";
+    } else if (rssi_dbm >= -90) {
+      qualityText = "Fair";
+    } else {
+      qualityText = "Weak";
+    }
+  } else if (csq_value == 31) {
+    qualityText = "Excellent";
+    rssi_dbm = -51;
+  } else {
+    qualityText = "Unknown";
+    rssi_dbm = 0;
+  }
+
+  // Display results on OLED
+  display.clearDisplay();
+  display.setCursor(0, 0);
+  display.println("Current Network:");
+  display.println(networks[currentNetworkIndex].name);
+  display.println();
+  display.println("Signal (CSQ):");
+  display.print(csq_value);
+  display.println("/31");
+  display.println();
+  display.println("Signal Strength:");
+  display.println(qualityText);
+  display.print(rssi_dbm);
+  display.println(" dBm");
+  display.display();
+}
+
